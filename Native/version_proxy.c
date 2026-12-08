@@ -1061,6 +1061,14 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID reserved)
         if (len >= 12 && _wcsicmp(exe + len - 12, L"Shipping.exe") == 0) {   /* только в самой игре */
             HANDLE t;
             apply_cmdline_args();     /* до WinMain: движок прочитает уже готовую командную строку */
+            {
+                HMODULE cr = LoadLibraryW(L"connect_redirect.dll");   /* редирект connect() на тестовый сервер */
+                if (cr) {
+                    typedef int (__cdecl *Install_t)(void);
+                    Install_t fn = (Install_t)GetProcAddress(cr, "ConnectRedirect_Install");
+                    if (fn) fn();
+                }
+            }
             t = CreateThread(NULL, 0, install_thread, NULL, 0, NULL);
             if (t) CloseHandle(t);
             t = CreateThread(NULL, 0, probe_thread, NULL, 0, NULL);     /* /vtune probe: поиск структуры хендлинга */
