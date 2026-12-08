@@ -19,8 +19,19 @@ jobs:
         working-directory: Native
         run: cl /nologo /utf-8 /LD /O2 /MT /W3 version_proxy.c /Fe:version.dll /link /MACHINE:X64
 
+      - name: Build connect_redirect.dll
+        shell: cmd
+        working-directory: Native
+        run: cl /nologo /utf-8 /LD /O2 /MT /W3 connect_redirect.c /Fe:connect_redirect.dll /link /MACHINE:X64 ws2_32.lib
+
       - uses: actions/upload-artifact@v4
         with:
           name: version-dll
           path: Native/version.dll
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: connect-redirect-dll
+          path: Native/connect_redirect.dll
           if-no-files-found: error
