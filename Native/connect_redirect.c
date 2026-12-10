@@ -19,14 +19,19 @@
  *    подключается, и все пакеты на этот адрес шлёт на целевой IP:PORT. В recvfrom() адрес
  *    отправителя ответов подменяется обратно на исходный — иначе RakNet выбросит ответы
  *    как пакеты от «чужого» адреса;
- *  - TCP connect() по умолчанию только логируется (tcp=on — редиректить и его).
+ *  - TCP connect() по умолчанию только логируется. tcp=<порт> перенаправляет TCP-подключения
+ *    только на этот порт назначения (IP меняется, порт остаётся прежним), tcp=on — все.
+ *  - в лог пишутся первые принятые от цели пакеты (адрес, размер, первый байт) — по ним видно,
+ *    отвечает ли сервер вообще и что именно (0x06 = OPEN_CONNECTION_REPLY_1, 0x19 = версия
+ *    протокола не совпала, 0x14 = нет свободных слотов, 0x17 = бан).
  *
  * Конфиг connect_redirect.txt рядом с exe (все строки необязательны, # — комментарий):
  *   195.18.27.226:2963   целевой сервер (порт 0 — оставить порт, выбранный игрой)
  *   udp=auto             auto — только RakNet-подключения (по умолчанию)
  *                        all  — любой не-локальный UDP (если auto ничего не поймал)
  *                        off  — UDP не трогать
- *   tcp=off              on — перенаправлять и TCP connect()
+ *   tcp=off              tcp=825 — перенаправлять TCP connect() только на порт 825;
+ *                        tcp=on — перенаправлять весь TCP (сломает HTTPS, обычно не нужно)
  * connect_redirect_off.txt рядом с exe — выключить редирект без пересборки.
  *
  * Сборка: cl /nologo /utf-8 /LD /O2 /MT /W3 connect_redirect.c /Fe:connect_redirect.dll /link /MACHINE:X64 ws2_32.lib
@@ -48,7 +53,9 @@ static char  g_ip_str[64] = "195.18.27.226";
 static int   g_port       = 2963;
 static ULONG g_ip_n       = 0;        /* целевой IP, сетевой порядок байт */
 static int   g_udp_mode   = 1;        /* 0 off, 1 auto, 2 all */
-static int   g_tcp_on     = 0;
+static int   g_tcp_mode   = 0;        /* 0 off, -1 весь TCP, >0 только этот порт назначения */
+static volatile LONG g_rx_logged = 0;
+static volatile LONG g_tx_count = 0, g_rx_hits = 0, g_tx_err = 0;
 static volatile LONG g_on = 1;
 
 typedef struct { ULONG ip; USHORT port; } Addr4;   /* оба поля в сетевом порядке байт */
@@ -231,10 +238,21 @@ static int WSAAPI hook_sendto(SOCKET s, const char *buf, int len, int flags, con
     if (redirect) {
         struct sockaddr_storage ss;
         int sl = tolen < (int)sizeof(ss) ? tolen : (int)sizeof(ss);
+        int r;
+        LONG n;
         memset(&ss, 0, sizeof(ss));
         memcpy(&ss, to, (size_t)sl);
         put_v4((struct sockaddr *)&ss, kind, &t);
-        return g_sendto(s, buf, len, flags, (const struct sockaddr *)&ss, sl);
+        r = g_sendto(s, buf, len, flags, (const struct sockaddr *)&ss, sl);
+        if (r == SOCKET_ERROR) {
+            DWORD e = (DWORD)WSAGetLastError();
+            if (InterlockedIncrement(&g_tx_err) <= 5) rlog("sendto на цель вернул ошибку WSA %lu", (unsigned long)e);
+            WSASetLastError((int)e);
+        }
+        n = InterlockedIncrement(&g_tx_count);
+        if (n == 5 || n == 20 || n == 60)
+            rlog("на цель отправлено пакетов: %ld, ответов от неё принято: %ld", (long)n, (long)g_rx_hits);
+        return r;
     }
     return g_sendto(s, buf, len, flags, to, tolen);
 }
@@ -251,6 +269,13 @@ static int WSAAPI hook_recvfrom(SOCKET s, char *buf, int len, int flags, struct 
             LeaveCriticalSection(&g_cs);
             t = target_for(&orig);
             hit = same(&a, &t) && !same(&a, &orig);
+            if (hit) InterlockedIncrement(&g_rx_hits);
+            if (!is_special(a.ip) && g_rx_logged < 20) {      /* диагностика: первые принятые пакеты с любого адреса */
+                char sr[32];
+                InterlockedIncrement(&g_rx_logged);
+                rlog("UDP recvfrom <- %s (%d байт, первый байт 0x%02X)%s", fmt_addr(&a, sr, sizeof(sr)), r,
+                     r > 0 ? (unsigned)(unsigned char)buf[0] : 0u, hit ? " (это ответ цели)" : (a.ip == g_ip_n ? " — тот же IP, но порт не совпал с целью" : ""));
+            }
             if (hit) {
                 put_v4(from, kind, &orig);      /* RakNet должен видеть ответ от того адреса, куда он слал */
                 if (InterlockedExchange(&g_reply_logged, 1) == 0) {
@@ -271,8 +296,8 @@ static int WSAAPI hook_connect(SOCKET s, const struct sockaddr *name, int namele
 
     if (g_on && (kind = get_v4(name, namelen, &a)) != 0 && !is_special(a.ip)) {
         char sa[32], st[32];
-        t = target_for(&a);
-        redirect = g_tcp_on && !same(&a, &t);
+        t = a; t.ip = g_ip_n;                  /* TCP: меняем только IP, порт остаётся прежним */
+        redirect = g_tcp_mode != 0 && (g_tcp_mode < 0 || (int)ntohs(a.port) == g_tcp_mode) && !same(&a, &t);
         EnterCriticalSection(&g_cs);
         if (seen_first(g_seen_tcp, &g_nseen_tcp, &a))
             rlog("TCP connect -> %s%s", fmt_addr(&a, sa, sizeof(sa)), redirect ? "" : " (не трогаю)");
@@ -325,7 +350,9 @@ static void load_config(void)
                 else if (_strnicmp(line + 4, "all", 3) == 0) g_udp_mode = 2;
                 else g_udp_mode = 1;
             } else if (_strnicmp(line, "tcp=", 4) == 0) {
-                g_tcp_on = _strnicmp(line + 4, "on", 2) == 0;
+                if (_strnicmp(line + 4, "on", 2) == 0) g_tcp_mode = -1;
+                else if (line[4] >= '0' && line[4] <= '9') g_tcp_mode = atoi(line + 4);
+                else g_tcp_mode = 0;
             } else {
                 char *colon = strchr(line, ':');
                 if (colon) { *colon = 0; g_port = atoi(colon + 1); }
@@ -396,7 +423,8 @@ __declspec(dllexport) int __cdecl ConnectRedirect_Install(void)
     InitializeCriticalSection(&g_cs);
     load_config();
     rlog("=== старт: цель %s:%d, udp=%s, tcp=%s, редирект %s ===", g_ip_str, g_port,
-         g_udp_mode == 0 ? "off" : g_udp_mode == 2 ? "all" : "auto", g_tcp_on ? "on" : "off",
+         g_udp_mode == 0 ? "off" : g_udp_mode == 2 ? "all" : "auto",
+         g_tcp_mode == 0 ? "off" : g_tcp_mode < 0 ? "on" : "порт из конфига",
          g_on ? "включён" : "ВЫКЛЮЧЕН (есть connect_redirect_off.txt)");
 
     ws = GetModuleHandleW(L"ws2_32.dll");
